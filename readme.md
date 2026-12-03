@@ -1,5 +1,3 @@
-A web scrapper to visit Honeywell Trend BEMS controller's webpages and modify information on a large scale. 
-
 Trend Web Bot:
 
 This tool can be used to visit and scrape information from multiple Honeywell Trend Controllers webpages, as well as change information in them.
@@ -18,35 +16,25 @@ Example of use:
 ***********************************
 limitations:
 Has been tested with IQ3, IQ4 and IQ5 only. 
-Logins will all be tried one after another until access is granted for EVERY controller where a password/PIN is required. If all your controllers have different login, this may be very long.
+The login that succeeds for a controller is moved to the front of the login list and tried first for subsequent controllers. If it fails, the remaining logins are tried in their existing order; whichever login succeeds becomes the new priority.
 
 ***********************************
 Instructions:
 
 Setup:
 
-The tool relies on the controllers list for which an empty template had been provided; this needs to be filled in with at least the IPs to do anything at all. 
+The tool can read controller lists from CSV or Excel (`.xlsx`/`.xlsm`). On first launch, select the list file; the selected path is remembered for future launches, and you can change it with **Select controller list**. It detects the worksheet and columns for site, LAN, OS/node address, and IP from their headers, so columns may appear in any order and the worksheet does not need the original name. Header spelling can vary. Missing fields are left blank and logged; an IP column is needed to connect to controllers, and rows without an IP are skipped. CSV scan results are written to a new Excel workbook.
 If any or your controllers are PIN/password protected (they should) then all the possible login/password/PIN combinations need to be entered in the login sheet for which an empty template is provided.
 
-If you have a few controllers, then filling the sheet manually once may be the easiest option. Likely, you have a lot of controller and it makes more sense to create a sheet from your front-end. You should be able to export this from IQ Vision/Niagara front-end through clever BQL scripting, although I did not test this method yet. From 963, the easiest way is to export the list from your database. You can do this with "sql server management studio" *SSMS* (free ms application) by copying your 963 database (i96X_data fron your server's drive, you will need to stop 963 to copy and paste it), attaching it to a local SQL server with SSMS and running the following SQL query to get the equivalent OS_full_list excel sheet:
-
-SELECT s.[siteID],s.[siteLabel],s.[siteConnectionString],
-	l.[LanNo],l.[theLabel],
-	 os.[NodeAddress],os.[theLabel],os.[outPin],os.[deviCeResponse],os.[nodeIpAddr],
-	 os.[TimeMasterStatus]
-  FROM [i96X].[dbo].[Outstations] AS os
-FULL OUTER JOIN [i96X].[dbo].[Lans] AS l ON os.[lanID]=l.[lanID]
-FULL OUTER JOIN [i96X].[dbo].[SiteDetails] AS s ON s.[siteID]=l.[siteID]
-ORDER BY s.[siteLabel]
+If you have a few controllers, then filling the sheet manually once may be the easiest option. Likely, you have a lot of controller and it makes more sense to create a sheet from your front-end. You should be able to export this from IQ Vision/Niagara front-end through clever BQL scripting.
 
 
 Use: 
 
-Extract somewhere where you can access all your controllers IPs, double click on trend_web_bot.exe. You will need to select sites (from the cotroller list at setup) and properties to be extracted each time you run the software. By default, Scan/Replace will scan only. If you open the Replace interface and check "Replace", then you will also be replacing info. The interface should be self explanatory if you get there. Your results will be in an excel sheet "scan_result_datetime.xls" in the same folder. IF you get any error, make sure you filled in "OS_full_list" and "OS_logins", kept their original name and kept them in their original location (main folder).
+Extract somewhere where you can access all your controllers IPs, double click on trend_web_bot.py. Your site and scan-page selections are remembered between runs when possible. If a remembered site is no longer available in the selected controller list, the tool reports it and stops before scanning or opening the Replace interface; update the site selection to continue. An unavailable scan-page selection is reported before scanning. Use **Discover pages** after selecting sites to read their Modules menus. Newly discovered pages are added to the scan-page selector and remembered for future runs. A discovered page that an older controller does not support is reported on that page's results sheet, and scanning continues for the remaining pages. The selected CSV or Excel controller list is also remembered between runs and can be changed with **Select controller list**. **Scan** reads the selected pages and saves results to an Excel sheet in the same folder. **Replace** is a separate action: open **Replace Interface** to choose the target page, property, and old/new values; the **Replace** button appears only while that interface is open and asks for confirmation before writing to selected controllers.
 
-***THIS WILL NOT WORK WITHOUT SETING UP THE OS_full_list EXCEL SHEET***
+Select the Excel login workbook on first launch if `OS_logins.xlsx` is not present beside the app. Its path is remembered between runs, and you can change it with **Select logins**. The first worksheet must contain `user`, `password`, and `pin` columns.
 
+Failed or unreachable controllers are retried once at the end of the scan. Their results are written to the original row, with a recovery or failure status and the available site, LAN, OS, and IP details.
 
-***************SOURCE**************
-
-The source code has been included as "trend_web_bot.py" for anyone to review or continue.
+To build the portable Windows executable, run `python -m PyInstaller trend_web_bot.spec` from the project folder. This bundles the page configuration files from `json_dat` and `msedgedriver.exe`; the driver version must match the installed Microsoft Edge version.
