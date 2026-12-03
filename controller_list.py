@@ -212,28 +212,32 @@ def save_selections(sites, properties, settings_file=None):
     _save_settings(saved, settings_file)
 
 
-def load_saved_page_links(settings_file=None):
+def load_saved_discovered_pages(settings_file=None):
     settings_file = settings_file or _settings_path()
     saved = _load_settings(settings_file)
-    pages = saved.get("discovered_pages", {})
-    if not isinstance(pages, dict) or any(
-        not isinstance(name, str) or not isinstance(href, str)
-        for name, href in pages.items()
+    pages = saved.get("discovered_pages", [])
+    if isinstance(pages, dict):
+        if any(not isinstance(name, str) for name in pages):
+            raise ValueError("Saved discovered page names must be strings.")
+        pages = list(pages)
+        saved["discovered_pages"] = pages
+        _save_settings(saved, settings_file)
+    if not isinstance(pages, list) or any(
+        not isinstance(name, str) for name in pages
     ):
-        raise ValueError("Saved discovered pages must map names to link strings.")
+        raise ValueError("Saved discovered pages must be a list of names.")
     return pages
 
 
-def save_page_links(pages, settings_file=None):
-    if not isinstance(pages, dict) or any(
-        not isinstance(name, str) or not isinstance(href, str)
-        for name, href in pages.items()
+def save_discovered_pages(pages, settings_file=None):
+    if not isinstance(pages, (list, tuple)) or any(
+        not isinstance(name, str) for name in pages
     ):
-        raise ValueError("Discovered pages must map names to link strings.")
+        raise ValueError("Discovered pages must be a list of names.")
 
     settings_file = settings_file or _settings_path()
     saved = _load_settings(settings_file)
-    saved["discovered_pages"] = pages
+    saved["discovered_pages"] = list(dict.fromkeys(pages))
     _save_settings(saved, settings_file)
 
 

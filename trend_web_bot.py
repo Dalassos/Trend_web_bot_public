@@ -3,33 +3,49 @@ import builtins
 import re
 import json
 import sys
-from urllib.parse import urljoin
 
 import datetime
 import time
 
 import pandas as pd
-from openpyxl import Workbook, load_workbook
 from controller_list import (
     CONTROLLER_COLUMNS,
     load_controller_list,
     load_saved_controller_path,
     load_saved_login_path,
-    load_saved_page_links,
+    load_saved_discovered_pages,
     load_saved_selections,
     find_unavailable_selections,
-    save_page_links,
+    save_discovered_pages,
     save_selections,
     save_controller_path,
     save_login_path,
 )
-from login_workbook import load_login_users
-from scan_results import record_scan_failure, retry_failed_controllers
+from login_workbook import is_encrypted_workbook, load_login_users
+from scan_results import (
+    create_scan_workbook,
+    order_scan_sheets,
+    record_scan_failure,
+    record_scan_status,
+    record_missing_subproperty_rows,
+    remove_empty_scan_placeholder,
+    page_scan_outcome,
+    retry_failed_controllers,
+    write_scan_properties,
+)
+from login_form import (
+    fill_and_submit_login_form,
+    login_form_present,
+    wait_for_login_form_to_disappear,
+)
 
 import requests
 from selenium import webdriver
-from selenium.common.exceptions import WebDriverException
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import (
+    StaleElementReferenceException,
+    TimeoutException,
+    WebDriverException,
+)
 from selenium.webdriver.support.select import Select
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
@@ -37,12 +53,17 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.edge.service import Service
 
 from bs4 import BeautifulSoup
-from trend_html import find_value_cell
-from page_catalog import extract_page_links, merge_page_links
+from trend_html import find_value_cell, is_login_page, page_response_error
+from page_catalog import extract_page_names, has_modules_menu, merge_page_names
+from page_navigation import (
+    click_visible_link,
+    has_visible_menu_links,
+    wait_for_page_change,
+)
 
 import tkinter as tk
 from tkinter import ttk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, simpledialog
 from tkinter import ttk
 
 
@@ -54,9 +75,8 @@ OUTPUT = 'scan_results_'+str(datetime.datetime.now()).split('.')[0].replace(' ',
 LOGIN_FILE = 'OS_logins.xlsx'
 PARAMETER_TABLE_LIST = {'id':'parameterTable', 'name':'Adjust'}
 LOADTIME = 1.8 #used for wait time before scanning/testing page
-NAVIGATION_MAX_ATTEMPTS = 3
 NAVIGATION_TIMEOUT = 15
-NAVIGATION_RETRY_DELAY = 1
+RETRY_TIMEOUT = 30
 LOGFILE = "trend_web_bot.log"
 ERRORLOG = "error.log"
 
@@ -105,6 +125,20 @@ def choose_login_workbook(parent):
     )
 
 
+def load_login_workbook_for_run(path, parent):
+    password = None
+    if is_encrypted_workbook(path):
+        password = simpledialog.askstring(
+            "Login workbook password",
+            "Enter the password to open the login workbook:",
+            show="*",
+            parent=parent,
+        )
+        if password is None:
+            return None
+    return fetch_users(path, password)
+
+
 def controller_sites(data):
     site_values = data["siteLabel"].fillna("Unassigned").astype(str).str.strip()
     site_values = site_values.replace("", "Unassigned")
@@ -125,19 +159,6 @@ def log_controller_list_details(sheet_name, detected_columns):
             f"{missing_columns}"
         )
 
-
-def create_scan_workbook(controller_path, data):
-    if os.path.splitext(controller_path)[1].lower() != ".csv":
-        return load_workbook(controller_path)
-
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "Controller List"
-    sheet.append(list(EXCEL_MAPPING.values()))
-    for _, row in data.iterrows():
-        item = controller(row)
-        sheet.append([item.site, item.lan, item.os, item.ip])
-    return workbook
 
 #Relative file paths from constants for portability
 ResultSheet = application_path(OUTPUT)
@@ -244,95 +265,58 @@ def find_associated_element(soup, target_text):
     log.login(f"find_associated_element success, returning {value_cell}")
     return value_cell
 
-def visit_webpage_selenium(url, driver):
+def visit_webpage_selenium(url, driver, timeout=NAVIGATION_TIMEOUT):
     log.login("visit_webpage_selenium fct")
     try:
         # Navigate to the webpage
+        driver.set_page_load_timeout(timeout)
         driver.get(f"http://{url}")
         page_source = driver.page_source
 
         # Check if the page loaded successfully
         if ("404 Not Found" not in page_source and page_source != None and page_source !=""):
-            log.login(f"Successfully visited {url}")
-            print("Content:")
-            print(page_source)
+            log.login("Controller page loaded successfully.")
             return page_source, True
         else:
-            log.login(f"Failed to visit {url}. Page not found.")
+            log.login("Controller page did not return usable content.")
             return "no answer", False
     except TimeoutException as e:
-        log.login(f"Timeout visiting {url}: {e}")
+        log.login(f"Timed out loading controller page ({type(e).__name__}).")
         return "timeout error", False
     
     except WebDriverException as e:
-            log.login(f"Web driver exception: {url}: {e}")
+            log.login(f"WebDriver failed loading controller page ({type(e).__name__}).")
             return "access error", False
     
-def get_column_number(sheet, target_value):
-    log.login(f"get_column_number function, target value: {target_value} in sheet: {sheet}")
-    # Iterate over cells in the first row of the sheet
-    result = (-1)
-    try:
-        for cell in sheet[1]:
-            # Check if the cell value matches the target value
-            if cell.value == target_value:
-                # Return the column number (index) of the matching cell
-                result = cell.column
-                log.login(f"column found: {result}")
-        log.login(f"get_column_number function failed, column not found")   
-    except Exception as e:
-        log.login(f"get_column_number function error : {e}")
-    finally:
-        log.login(f"get_column_number completed result = {result}")
-    return result
-
 def update_xls_prop_sheet(controller, scrape_res, xls, index):
     log.login(f"update_xls_prop_sheet function")
-    #if subpages
-    try:
-        log.login(f"property : {scrape_res}")
-        page = scrape_res[0]
-        props = scrape_res[1]
-        log.login(f"page : {page}, props : {props}, index : {index}")
-        OS_info = {'site':controller.site,'Lan':controller.lan,'OS':controller.os,'IP':controller.ip}
-        OS_info.update(props)
-        props = OS_info.copy()
-        #sheet = subpage["Type"]
-        if page not in xls.sheetnames:
-            xls.create_sheet(page)
-        log.login(f"sheet : {page}")
-        for property in props:
-            column_nb = get_column_number(xls[page], property)
-            log.login(f"for property {property}, value is {props[property]}")
-            if column_nb < 0:
-                header_cells = xls[page][1]
-                column_nb = next(
-                    (cell.column for cell in header_cells if cell.value is None),
-                    len(header_cells) + 1,
-                )
-                log.login(f"property {property} not found, adding to sheet {page} at column {column_nb}")
-                xls[page].cell(row=1, column=(column_nb)).value = property
-            xls[page].cell(row=index, column=column_nb).value = props[property]
+    page, properties = scrape_res
+    log.login(f"page : {page}, props : {properties}, index : {index}")
+    write_scan_properties(xls, page, controller, properties, index)
+    log.login("update_xls_prop_sheet function complete")
 
-            log.login(f"update_xls_prop_sheet function complete")
-    except Exception as e:
-        log.login(f"update_xls_prop_sheet function error : {e}")
-
-def fetch_users(logins):
+def fetch_users(logins, password=None):
     #return user, password, pin in strings
     log.login(f"fetch_users function")
     try:
-        user_list = load_login_users(logins)
+        user_list = load_login_users(logins, password)
         log.login(f"loaded {len(user_list)} login combinations")
         return user_list
     except Exception as e:
-        log.login(f"fetch_users function error : {e}")
+        log.login(f"fetch_users function error ({type(e).__name__})")
         raise
 
 class scraper:
     def __init__(
-        self, controller, driver, pages_list, param_list, user_list, output, index,
-        page_links=None,
+        self,
+        controller,
+        driver,
+        pages_list,
+        param_list,
+        user_list,
+        output,
+        index,
+        retry=False,
     ):
         log.login(f"scraper object init with pages: {pages_list} and param: {param_list}")
         self.OS = controller
@@ -343,8 +327,14 @@ class scraper:
         self.user_list = user_list
         self.output = output
         self.scrape_index = index
-        self.page_links = page_links or {}
-        self.wait = WebDriverWait(self.driver, LOADTIME)  # Wait for a maximum time, in seconds
+        self.navigation_timeout = RETRY_TIMEOUT if retry else NAVIGATION_TIMEOUT
+        self.load_timeout = RETRY_TIMEOUT if retry else LOADTIME
+        self.last_page_failure = None
+        self.last_login_failure = None
+        self.page_failures = []
+        self.subpage_failures = []
+        self.subpage_successes = set()
+        self.wait = WebDriverWait(self.driver, self.load_timeout)
         for param in self.param_list:
             log.login(f"for param {param}, value is {param_list[param]}")
         log.login(f"scraper object init done")
@@ -352,115 +342,184 @@ class scraper:
     def scrape_all(self, pages_list):
         log.login(f"scrape_all fct - properties: {pages_list}")
         try:
+            self.page_failures = []
+            self.subpage_failures = []
+            self.subpage_successes = set()
             if not self.ctlr_online_test():
                 return False, "Controller did not respond"
             if not self.ctlr_login(self.user_list):
-                return False, "Access denied"
+                return False, self.last_login_failure or "Access denied"
 
-            unavailable_pages = []
+            page_failures = []
             for page in pages_list:
                 log.login(f"scraping page: {page}")
+                self.last_page_failure = None
                 if not self.scrape_page(page, 0, 2):
-                    reason = f"Page is unavailable on this controller: {page}"
-                    unavailable_pages.append((page, reason))
+                    detail = self.last_page_failure or "No readable page data was returned."
+                    reason = f"Could not read page {page}: {detail}"
+                    page_failures.append((page, reason))
                     log.login(reason)
-                    record_scan_failure(
-                        self.output,
-                        [page],
-                        self.OS,
-                        self.scrape_index,
-                        reason,
+                    has_subpage_activity = any(
+                        failed_path.startswith(f"{page}_")
+                        for failed_path, _ in self.subpage_failures
+                    ) or any(
+                        subpage_path.startswith(f"{page}_")
+                        for subpage_path in self.subpage_successes
                     )
+                    if not has_subpage_activity:
+                        record_scan_failure(
+                            self.output,
+                            [page],
+                            self.OS,
+                            self.scrape_index,
+                            reason,
+                        )
 
-            if unavailable_pages:
+            self.page_failures = page_failures
+            if page_failures:
                 log.login(
-                    "controller scan completed with unavailable pages: "
-                    + ", ".join(page for page, _ in unavailable_pages)
+                    "controller scan completed with page failures: "
+                    + ", ".join(page for page, _ in page_failures)
                 )
-
-            return True, None
+            return page_scan_outcome(page_failures)
         except Exception as e:
             log.login(f"scrape_all error: {e}")
             return False, "Scan error"
 
     def scrape_page(self, page, count, max_count, path = ""):
         log.login(f"scrape_page fct: {page}")
+        is_top_level = path == ""
+        page_opened = False
+
+        def restore_parent():
+            nonlocal page_opened
+            if not page_opened:
+                return True
+            page_opened = False
+            return self.return_to_parent()
+
+        def record_subpage_failure(reason):
+            if count == 0:
+                return
+            failure = (path, reason)
+            if failure in self.subpage_failures:
+                return
+            self.subpage_failures.append(failure)
+            record_scan_failure(
+                self.output,
+                [path],
+                self.OS,
+                self.scrape_index,
+                f"Could not read subproperty {path}: {reason}",
+            )
+
         if path == "":
             path = page
         else:
             path = f"{path}_{page}"
         try:
-            page_href = self.page_links.get(page)
-            if page_href:
-                target_url = urljoin(f"http://{self.url}/", page_href)
-                self.driver.set_page_load_timeout(NAVIGATION_TIMEOUT)
-                self.driver.get(target_url)
-            elif not self.open_link_same_tab(By.XPATH, page):
+            if not self.open_link_same_tab(
+                page,
+                menu_page=is_top_level,
+                content_page=not is_top_level,
+            ):
                 log.login(f"scrape_page stopped because navigation failed: {page}")
+                self.last_page_failure = "Could not navigate to the selected page link."
+                record_subpage_failure(self.last_page_failure)
+                return False
+            page_opened = True
+
+            html_content = self.driver.page_source
+            response_error = page_response_error(html_content)
+            if response_error:
+                log.login(f"controller rejected page {page}: {response_error}")
+                self.last_page_failure = response_error
+                record_subpage_failure(response_error)
+                if not restore_parent():
+                    self.last_page_failure = (
+                        "Could not return to the parent page after scanning."
+                    )
+                record_subpage_failure(self.last_page_failure)
                 return False
 
-            try:
-                html_content = self.driver.page_source
-                unavailable_markers = (
-                    "error 403 forbidden",
-                    "error 404",
-                    "404 not found",
-                    "session expired",
-                )
-                if any(
-                    marker in html_content.lower()
-                    for marker in unavailable_markers
-                ):
-                    log.login(
-                        f"controller reported the selected page as unavailable: {page}"
-                    )
-                    return False
-                parameter_table, parameters = self.find_param_table(html_content)
-            
+            parameter_table, parameters = self.find_param_table(html_content)
+            if parameters:
                 all_fields = dict()
-                success = bool(parameters)
-                if not success:
-                    raise ValueError(f"No readable properties found on page: {page}")
                 for parameter in parameters:
                     log.login(f"parameter {parameters.index(parameter)}: {parameter}")
                     field = parameter.get_text(strip=True)
                     value, success = self.scrape_element(parameter_table, field)
                     log.login(f"parameter {parameters.index(parameter)}: {field} = {value}")
                     if not success:
+                        self.last_page_failure = f"Could not read property: {field}."
+                        record_subpage_failure(self.last_page_failure)
+                        restore_parent()
                         return False
-                    all_fields.update({field : value})
-                all_fields.update({"timestamp" : str(datetime.datetime.now())})
-            
-                if success:
-                    update_xls_prop_sheet(self.OS, [path,all_fields], self.output, self.scrape_index)
-                    self.driver.back()
+                    all_fields.update({field: value})
+                all_fields.update({"timestamp": str(datetime.datetime.now())})
+                update_xls_prop_sheet(
+                    self.OS,
+                    [path, all_fields],
+                    self.output,
+                    self.scrape_index,
+                )
+                if not restore_parent():
+                    self.last_page_failure = (
+                        "Could not return to the parent page after scanning."
+                    )
+                    record_subpage_failure(self.last_page_failure)
+                    return False
+                if count > 0:
+                    self.subpage_successes.add(path)
                 log.login(f"scrape_page fct complete, values: {[path,all_fields]}")
-                return success
-            except Exception as e:
-                log.login(f"scrape_page error: {e}")
-                if count < max_count:
-                    log.login(f"scrape_page one level deeper")
-                    links, links_found = self.get_links()
-                    if not links_found or not links:
-                        return False
-                    count += 1
-                    all_success = True
-                    for sub in links:
-                        log.login(f"sublink is: {sub}")
-                        success = self.scrape_page(
-                            sub.get_text(" ", strip=True), count, max_count, path
-                        )
-                        log.login(f"for sublink {sub}, success = {success}")
-                        if not success:
-                            all_success = False
-                    log.login(f"success: {all_success}")
-                    return all_success
-                else:
-                    for _ in range(max_count):
-                        self.driver.back()
-                    return  False   
+                return True
+
+            self.last_page_failure = (
+                f"No readable properties were found on page {page}."
+            )
+            if count >= max_count:
+                record_subpage_failure(self.last_page_failure)
+                restore_parent()
+                return False
+
+            log.login("scrape_page one level deeper")
+            links, links_found = self.get_links()
+            if not links_found or not links:
+                self.last_page_failure = (
+                    "The page contained no readable properties or subpages."
+                )
+                record_subpage_failure(self.last_page_failure)
+                restore_parent()
+                return False
+
+            all_success = True
+            for sub in links:
+                log.login(f"sublink is: {sub}")
+                success = self.scrape_page(
+                    sub.get_text(" ", strip=True), count + 1, max_count, path
+                )
+                log.login(f"for sublink {sub}, success = {success}")
+                if not success:
+                    all_success = False
+            log.login(f"success: {all_success}")
+            if not all_success and self.last_page_failure is None:
+                self.last_page_failure = (
+                    "One or more nested pages could not be read."
+                )
+            if not restore_parent():
+                self.last_page_failure = (
+                    "Could not return to the parent page after scanning "
+                    "nested pages."
+                )
+                record_subpage_failure(self.last_page_failure)
+                return False
+            return all_success
         except Exception as e:
             log.login(f"scrape_page error - could not access page : {e}")
+            if self.last_page_failure is None:
+                self.last_page_failure = str(e)
+            restore_parent()
+            record_subpage_failure(self.last_page_failure)
             return False
             
     def scrape_element(self, soup, element):
@@ -528,82 +587,178 @@ class scraper:
     def get_all_pages(self):
         log.login("get_all_pages fct")
         try:
-            modules_url = urljoin(f"http://{self.url}/", "modules.htm")
-            self.driver.get(modules_url)
-            pages = extract_page_links(self.driver.page_source)
+            if not self.open_modules_menu():
+                raise RuntimeError(
+                    "Could not open the controller Modules menu by clicking its link."
+                )
+            WebDriverWait(
+                self.driver,
+                NAVIGATION_TIMEOUT,
+                ignored_exceptions=(StaleElementReferenceException,),
+            ).until(
+                lambda driver: (
+                    has_modules_menu(driver.page_source)
+                    and has_visible_menu_links(driver)
+                )
+            )
+            pages = extract_page_names(self.driver.page_source)
+            if not pages:
+                raise ValueError("The controller Modules menu contains no page links.")
             log.login(f"discovered controller pages: {pages}")
             return pages, True
+        except TimeoutException:
+            message = (
+                "The controller Modules menu did not load. The controller may have "
+                "redirected, the session may have expired, or its menu markup may differ."
+            )
+            log.login(f"get_all_pages error: {message}")
+            return message, False
         except Exception as e:
             log.login(f"get_all_pages error: Error getting controller pages: {e}")
-            return "get_all_pages error", False
+            return f"Could not read controller Modules menu: {e}", False
 
     def ctlr_login(self,user_list):
         log.login(f"ctlr_login fct")
         try:
+            self.last_login_failure = None
             if self.ctlr_access_test():
                 log.login(f"ctlr_login fct completed: access granted")
                 return True
 
             for index, user in enumerate(user_list):
-                log.login(f"access denied, login attempt")
-                html_content = visit_webpage_selenium(f"{self.url}/login.htm", self.driver)
-                if (html_content[1] == False) : 
-                    log.login(f"error: login page access denied")
+                attempt = index + 1
+                attempt_started = time.perf_counter()
+                self.last_login_failure = None
+                log.login(
+                    f"Login attempt {attempt}/{len(user_list)}: opening the login page."
+                )
+                html_content = visit_webpage_selenium(
+                    f"{self.url}/login.htm",
+                    self.driver,
+                    self.navigation_timeout,
+                )
+                if not html_content[1]:
+                    self.last_login_failure = (
+                        "Could not load the controller login page."
+                    )
+                    log.login(f"Login attempt stopped: {self.last_login_failure}")
                     return False
-                else:
-                    log.login(f"login page accessed succesfully")
-                    #log.login(f"page source: {html_content[0]}")
-                    write_newVal(html_content[0], "username", str(user[0] or ""), self.driver)
-                    write_newVal(html_content[0], "password", str(user[1] or ""), self.driver)
-                    login_button = self.driver.find_element("xpath", '//input[@type="submit" and @value="Login"]')
-                    login_button.click()
 
-                if self.ctlr_access_test(wait_for_menu=True):
+                login_page_url = self.driver.current_url
+                try:
+                    submitted, detail = fill_and_submit_login_form(
+                        self.driver,
+                        str(user[0] or ""),
+                        str(user[1] or ""),
+                        str(user[2] or "") if len(user) > 2 else "",
+                    )
+                except Exception as e:
+                    self.last_login_failure = (
+                        f"Could not populate the login form ({type(e).__name__})."
+                    )
+                    log.login(f"Login attempt stopped: {self.last_login_failure}")
+                    return False
+                if not submitted:
+                    self.last_login_failure = detail
+                    log.login(f"Login attempt stopped: {detail}")
+                    return False
+                log.login(
+                    f"Login attempt {attempt}/{len(user_list)}: {detail} "
+                    f"URL changed: {self.driver.current_url != login_page_url}."
+                )
+
+                try:
+                    wait_for_login_form_to_disappear(
+                        self.driver, self.load_timeout
+                    )
+                except TimeoutException:
+                    self.last_login_failure = (
+                        "The controller still displayed its login form after submission."
+                    )
+                    log.login(
+                        f"Login attempt {attempt}/{len(user_list)} was not confirmed: "
+                        f"{self.last_login_failure} "
+                        f"Elapsed: {time.perf_counter() - attempt_started:.2f}s."
+                    )
+                    continue
+
+                log.login(
+                    f"Login attempt {attempt}/{len(user_list)}: login form disappeared "
+                    "after submission; checking the authenticated page. "
+                    f"Elapsed: {time.perf_counter() - attempt_started:.2f}s."
+                )
+                if self.ctlr_access_test():
                     if index:
                         user_list.insert(0, user_list.pop(index))
                     log.login(f"ctlr_login fct completed: access granted")
                     return True
+                log.login(
+                    f"Login attempt {attempt}/{len(user_list)}: credentials were "
+                    f"submitted, but authentication was not verified: "
+                    f"{self.last_login_failure}"
+                )
 
-            log.login(f"ctlr_login fct completed: access denied")
+            failure = self.last_login_failure or "Access denied"
+            log.login(f"ctlr_login fct completed: {failure}")
             return False
         except Exception as e:
-            log.login(f"ctlr_login error: Error login into controller: {e}")
+            log.login(
+                f"ctlr_login failed ({type(e).__name__}); "
+                "exception details omitted to protect credentials."
+            )
+            self.last_login_failure = (
+                f"Login/access check failed ({type(e).__name__})."
+            )
             return False
 
-    def ctlr_access_test(self, wait_for_menu=False):
+    def ctlr_access_test(self):
         log.login(f"ctlr_access_test fct")
         try:
-            modules_xpath = "//a[@class='mainlink' and contains(translate(text(), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'),'modules')]"
-            if wait_for_menu:
-                page_link = self.wait.until(
-                    EC.element_to_be_clickable((By.XPATH, modules_xpath))
+            page_source = self.driver.page_source
+            if login_form_present(self.driver) or is_login_page(page_source):
+                self.last_login_failure = (
+                    "The controller login form is still visible."
                 )
-            else:
-                page_link = EC.element_to_be_clickable(
-                    (By.XPATH, modules_xpath)
-                )(self.driver)
-                if not page_link:
-                    log.login("ctlr_access_test: Modules menu is not available")
-                    return False
-            log.login(f"page_link is: {page_link}")
-            page_link.click()
-            #page_link = wait.until(EC.visibility_of_element_located((By.LINK_TEXT, "Networks")))
-            page_link = self.wait.until(EC.element_to_be_clickable((By.XPATH, "//a[@class='submenu' and contains(translate(text(), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'),'networks')]")))
-            page_link.click()
-            test = True
-            self.driver.back()
-            log.login(f"ctlr_access_test fct completed. Result: {test}")
-            return test
+                log.login(f"ctlr_access_test failed: {self.last_login_failure}")
+                return False
+            response_error = page_response_error(page_source)
+            if response_error:
+                self.last_login_failure = response_error
+                log.login(f"ctlr_access_test failed: {response_error}")
+                return False
+
+            modules_xpath = (
+                "//a[@class='mainlink' and contains(translate(text(), "
+                "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'),'modules')]"
+            )
+            self.wait.until(
+                EC.element_to_be_clickable((By.XPATH, modules_xpath))
+            )
+            self.last_login_failure = None
+            log.login("ctlr_access_test completed: Modules link is available.")
+            return True
+        except TimeoutException:
+            self.last_login_failure = (
+                f"The Modules link was not available within "
+                f"{self.load_timeout} seconds."
+            )
+            log.login(f"ctlr_access_test failed: {self.last_login_failure}")
+            return False
         except Exception as e:
-            log.login(f"ctlr_access_test error: {e}")
-            log.login(f"page_source is: {self.driver.page_source}")
-            log.login(f"ctlr_access_test fct completed. Result: False")
+            self.last_login_failure = (
+                f"Could not verify the authenticated page ({type(e).__name__})."
+            )
+            log.login(f"ctlr_access_test failed: {self.last_login_failure}")
             return False   
 
     def ctlr_online_test(self):
         log.login(f"ctlr_online_test fct")
         try:
-            html_content = visit_webpage_selenium(self.url, self.driver)
+            html_content = visit_webpage_selenium(
+                self.url,
+                self.driver,
+                self.navigation_timeout,
+            )
             test_rslt = html_content[1]
             log.login(f"ctlr_online_test fct completed : {test_rslt}")    
             return test_rslt
@@ -611,39 +766,105 @@ class scraper:
             log.login(f"ctlr_online_test fct error: {e}")
             return False
 
-    def open_link_same_tab(self,by,value):
-            log.login(f"open_link_same_tab fct")
+    def open_modules_menu(self):
+        try:
             try:
-                page_link = self.wait.until(EC.presence_of_element_located((by, f"//a[translate(text(), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')='{value.lower()}']")))
-                href = page_link.get_attribute("href")
-                if not href:
-                    log.login(f"open_link_same_tab fct error: link has no href: {value}")
-                    return False
-                target_url = urljoin(self.driver.current_url, href)
-                self.driver.set_page_load_timeout(NAVIGATION_TIMEOUT)
-                for attempt in range(1, NAVIGATION_MAX_ATTEMPTS + 1):
-                    try:
-                        self.driver.get(target_url)
-                        log.login(
-                            f"open_link_same_tab fct completed on attempt {attempt}: "
-                            f"{target_url}"
-                        )
-                        return True
-                    except WebDriverException as e:
-                        log.login(
-                            f"navigation attempt {attempt}/{NAVIGATION_MAX_ATTEMPTS} "
-                            f"failed for {target_url}: {e}"
-                        )
-                        if attempt == NAVIGATION_MAX_ATTEMPTS:
-                            log.login(
-                                f"open_link_same_tab fct giving up after "
-                                f"{NAVIGATION_MAX_ATTEMPTS} attempts: {target_url}"
-                            )
-                            return False
-                        time.sleep(NAVIGATION_RETRY_DELAY)
-            except Exception as e:
-                log.login(f"open_link_same_tab fct error: {e}")
+                if (
+                    has_modules_menu(self.driver.page_source)
+                    and has_visible_menu_links(self.driver)
+                ):
+                    return True
+            except StaleElementReferenceException:
+                log.login(
+                    "Modules menu changed while checking it; retrying through "
+                    "the visible Modules link."
+                )
+
+            self.driver.set_page_load_timeout(self.navigation_timeout)
+            click_visible_link(
+                self.driver, "Modules", timeout=self.load_timeout
+            )
+            WebDriverWait(
+                self.driver,
+                self.navigation_timeout,
+                ignored_exceptions=(StaleElementReferenceException,),
+            ).until(
+                lambda driver: (
+                    has_modules_menu(driver.page_source)
+                    and has_visible_menu_links(driver)
+                )
+            )
+            log.login("Opened the controller Modules menu by clicking its link.")
+            return True
+        except TimeoutException:
+            log.login(
+                "Could not open the controller Modules menu: "
+                "its link or menu did not appear in time."
+            )
+            return False
+        except WebDriverException as e:
+            log.login(
+                f"Could not open the controller Modules menu "
+                f"({type(e).__name__})."
+            )
+            return False
+
+    def open_link_same_tab(
+        self, value, menu_page=False, content_page=False
+    ):
+        log.login(f"open_link_same_tab fct: clicking visible link {value}")
+        try:
+            if menu_page and not self.open_modules_menu():
                 return False
+
+            self.driver.set_page_load_timeout(self.navigation_timeout)
+            previous_url = self.driver.current_url
+            previous_source = self.driver.page_source
+            click_visible_link(
+                self.driver,
+                value,
+                timeout=self.navigation_timeout,
+                menu_only=menu_page,
+                content_only=content_page,
+            )
+            wait_for_page_change(
+                self.driver,
+                previous_url,
+                previous_source,
+                self.navigation_timeout,
+            )
+            log.login(f"Clicked visible link for page: {value}")
+            return True
+        except TimeoutException:
+            scope = "Modules menu" if menu_page else "current page"
+            log.login(
+                f"Could not find one visible link named {value} in the {scope}."
+            )
+            return False
+        except WebDriverException as e:
+            log.login(
+                f"Could not click page link {value} ({type(e).__name__})."
+            )
+            return False
+
+    def return_to_parent(self):
+        try:
+            previous_url = self.driver.current_url
+            previous_source = self.driver.page_source
+            self.driver.back()
+            wait_for_page_change(
+                self.driver,
+                previous_url,
+                previous_source,
+                self.navigation_timeout,
+            )
+            return True
+        except (TimeoutException, WebDriverException) as e:
+            log.login(
+                f"Could not return to the parent page "
+                f"({type(e).__name__})."
+            )
+            return False
     
 class controller:
     def __init__(self, row):
@@ -771,32 +992,55 @@ class GUI:
             return
 
         try:
-            new_user_list = fetch_users(selected_path)
-        except Exception as e:
-            log.login(f"error reading selected login workbook {selected_path}: {e}")
-            messagebox.showerror(
-                "Could not read login workbook",
-                f"The selected workbook could not be loaded:\n{e}",
-                parent=self.root,
-            )
-            return
-
-        try:
             save_login_path(selected_path)
         except Exception as e:
             log.login(f"could not remember login workbook path: {e}")
             messagebox.showwarning(
-                "Workbook loaded, but not saved",
-                f"The login workbook is loaded for this run, but its path could not be saved:\n{e}",
+                "Workbook selected, but not saved",
+                f"The login workbook is selected for this run, but its path could not be saved:\n{e}",
                 parent=self.root,
             )
 
         login_workbook_path = selected_path
-        self.user_list = new_user_list
+        self.user_list = None
         self.login_path_label.config(
-            text=f"Login workbook loaded: {os.path.basename(selected_path)}"
+            text=f"Login workbook selected: {os.path.basename(selected_path)}"
         )
-        log.login(f"loaded login workbook: {selected_path}")
+        log.login("selected login workbook; credentials will load when needed")
+
+    def ensure_login_users(self):
+        global login_workbook_path
+
+        if self.user_list is not None:
+            return True
+        if not login_workbook_path or not os.path.isfile(login_workbook_path):
+            messagebox.showerror(
+                "Login workbook required",
+                "Select an available login workbook before continuing.",
+                parent=self.root,
+            )
+            return False
+
+        try:
+            user_list = load_login_workbook_for_run(
+                login_workbook_path, self.root
+            )
+        except Exception as e:
+            log.login(f"error reading login workbook ({type(e).__name__})")
+            messagebox.showerror(
+                "Could not read login workbook",
+                f"The login workbook could not be loaded:\n{e}",
+                parent=self.root,
+            )
+            return False
+
+        if user_list is None:
+            return False
+        self.user_list = user_list
+        self.login_path_label.config(
+            text=f"Login workbook ready: {os.path.basename(login_workbook_path)}"
+        )
+        return True
 
     def select_controller_list(self):
         global controller_list_path, os_list
@@ -856,8 +1100,10 @@ class GUI:
                 parent=self.root,
             )
             return
+        if not self.ensure_login_users():
+            return
 
-        discovered = {}
+        discovered = []
         failures = []
         options = webdriver.EdgeOptions()
         options.page_load_strategy = "eager"
@@ -889,7 +1135,6 @@ class GUI:
                             self.user_list,
                             None,
                             0,
-                            self.page_links,
                         )
                         if not page_scraper.ctlr_online_test():
                             raise RuntimeError("Controller did not respond.")
@@ -898,7 +1143,7 @@ class GUI:
                         pages, success = page_scraper.get_all_pages()
                         if not success:
                             raise RuntimeError(str(pages))
-                        discovered = merge_page_links(discovered, pages)
+                        discovered = merge_page_names(discovered, pages)
                     except Exception as e:
                         log.login(f"page discovery failed for {site_label}: {e}")
                         failures.append(f"{site_label}: {e}")
@@ -912,7 +1157,7 @@ class GUI:
             return
 
         if not discovered:
-            details = "\n".join(failures) or "No page links were found."
+            details = "\n".join(failures) or "No page names were found."
             messagebox.showerror(
                 "No pages discovered",
                 "Could not discover pages from the selected sites:\n\n" + details,
@@ -920,14 +1165,13 @@ class GUI:
             )
             return
 
-        self.discovered_page_links = merge_page_links(
-            self.discovered_page_links, discovered
+        self.discovered_pages = merge_page_names(
+            self.discovered_pages, discovered
         )
-        self.page_links = merge_page_links(self.page_links, discovered)
-        self.property_list = list(self.page_links)
+        self.property_list = merge_page_names(self.property_list, discovered)
         self.replace_bar.page["values"] = self.property_list
         try:
-            save_page_links(self.discovered_page_links)
+            save_discovered_pages(self.discovered_pages)
         except Exception as e:
             log.login(f"could not save discovered pages: {e}")
             messagebox.showwarning(
@@ -951,8 +1195,12 @@ class GUI:
             current_data, _, _ = load_controller_list(controller_list_path, SHEET_NAME)
             with open(resource_path("json_dat/pages.json"), "r") as pages_file:
                 configured_pages = json.load(pages_file)
-            if not isinstance(configured_pages, dict):
-                raise ValueError("The scan-page configuration must be a JSON object.")
+            if isinstance(configured_pages, dict):
+                configured_pages = list(configured_pages)
+            if not isinstance(configured_pages, list) or any(
+                not isinstance(page, str) for page in configured_pages
+            ):
+                raise ValueError("The scan-page configuration must be a list of names.")
         except Exception as e:
             log.login(f"could not validate current site/page selections: {e}")
             messagebox.showerror(
@@ -964,10 +1212,9 @@ class GUI:
 
         os_list = current_data
         self.sites_list = controller_sites(current_data)
-        self.page_links = merge_page_links(
-            configured_pages, self.discovered_page_links
+        self.property_list = merge_page_names(
+            configured_pages, self.discovered_pages
         )
-        self.property_list = list(self.page_links)
         self.replace_bar.page["values"] = self.property_list
 
         unavailable = find_unavailable_selections(
@@ -1027,7 +1274,7 @@ class GUI:
             log.login(f"replace fct: for property: {page}/{prop}, replace {old} by {new}")
             try:
                 #find right page
-                scraper.open_link_same_tab(By.XPATH,page)
+                scraper.open_link_same_tab(page, menu_page=True)
 
                 try:
                     #scrape element
@@ -1083,6 +1330,8 @@ class GUI:
     def scan(self):
         if not self.validate_selections():
             return
+        if not self.ensure_login_users():
+            return
 
         def execute(self):
 
@@ -1091,7 +1340,7 @@ class GUI:
 
             try:
                 log.login("Preparing scan workbook")
-                excel_list = create_scan_workbook(controller_list_path, os_list)
+                excel_list = create_scan_workbook(self.selected_properties)
 
                 options = webdriver.EdgeOptions()
                 options.page_load_strategy = "eager"
@@ -1114,6 +1363,8 @@ class GUI:
                     # Loop through all rows using iterrows()
                     scrape_index = 1
                     failed_controllers = []
+                    failed_subpage_paths_by_row = {}
+                    scanned_controllers = {}
                     for index, row in os_list.iterrows():
                         TrendCont = None
                         current_result_index = None
@@ -1130,6 +1381,7 @@ class GUI:
                                 else :
                                     scrape_index += 1
                                     current_result_index = scrape_index
+                                    scanned_controllers[scrape_index] = TrendCont
                                     os_scraper = scraper(
                                         TrendCont,
                                         driver,
@@ -1138,24 +1390,46 @@ class GUI:
                                         self.user_list,
                                         excel_list,
                                         scrape_index,
-                                        self.page_links,
                                     )
                                     success, failure_reason = os_scraper.scrape_all(
                                         os_scraper.pages_list
                                     )
                                     scan_success = success
                                     if not success:
-                                        failed_controllers.append(
-                                            (TrendCont, scrape_index, failure_reason)
-                                        )
-                                        failure_queued = True
-                                        record_scan_failure(
-                                            excel_list,
-                                            self.selected_properties,
-                                            TrendCont,
-                                            scrape_index,
-                                            failure_reason,
-                                        )
+                                        if os_scraper.subpage_failures:
+                                            failed_subpage_paths_by_row[
+                                                scrape_index
+                                            ] = list(
+                                                dict.fromkeys(
+                                                    path
+                                                    for path, _ in os_scraper.subpage_failures
+                                                )
+                                            )
+                                            failed_controllers.append(
+                                                (TrendCont, scrape_index, failure_reason)
+                                            )
+                                            failure_queued = True
+                                            log.login(
+                                                "Subproperty failures were recorded; "
+                                                "queuing one controller retry."
+                                            )
+                                        elif os_scraper.page_failures:
+                                            log.login(
+                                                "Page-level failures were recorded; "
+                                                "skipping controller-level retry."
+                                            )
+                                        else:
+                                            failed_controllers.append(
+                                                (TrendCont, scrape_index, failure_reason)
+                                            )
+                                            failure_queued = True
+                                            record_scan_failure(
+                                                excel_list,
+                                                self.selected_properties,
+                                                TrendCont,
+                                                scrape_index,
+                                                failure_reason,
+                                            )
                         except Exception as e:
                             log.login(f"Controller failure, skipping controller {row} - "+str(e))
                             if TrendCont is not None:
@@ -1192,11 +1466,26 @@ class GUI:
                             self.user_list,
                             excel_list,
                             row_index,
-                            self.page_links,
+                            retry=True,
                         )
-                        return retry_scraper.scrape_all(
+                        result = retry_scraper.scrape_all(
                             retry_scraper.pages_list
                         )
+                        recovered_subpages = [
+                            path
+                            for path in failed_subpage_paths_by_row.get(
+                                row_index, []
+                            )
+                            if path in retry_scraper.subpage_successes
+                        ]
+                        if recovered_subpages:
+                            record_scan_status(
+                                excel_list,
+                                recovered_subpages,
+                                row_index,
+                                "Recovered on retry",
+                            )
+                        return result
 
                     retry_results = retry_failed_controllers(
                         excel_list,
@@ -1219,6 +1508,16 @@ class GUI:
                             )
                     try:
                         #add in code for custom output in case of failure
+                        record_missing_subproperty_rows(
+                            excel_list,
+                            self.selected_properties,
+                            scanned_controllers,
+                        )
+                        remove_empty_scan_placeholder(excel_list)
+                        order_scan_sheets(
+                            excel_list,
+                            self.selected_properties,
+                        )
                         excel_list.save(ResultSheet)
                     except Exception as e:
                         log.login(f"Write error: {e}")
@@ -1239,6 +1538,8 @@ class GUI:
             "Are you sure you want to write changes to the selected controllers?",
             parent=self.root,
         ):
+            return
+        if not self.ensure_login_users():
             return
 
         try:
@@ -1282,7 +1583,6 @@ class GUI:
                         self.user_list,
                         None,
                         index,
-                        self.page_links,
                     )
                     if not target_scraper.ctlr_online_test():
                         error.login(
@@ -1401,18 +1701,17 @@ class GUI:
 
     def __init__(
         self, sites_list, property_list, selected_list_path,
-        selected_login_path, login_users, root=None, page_links=None
+        selected_login_path, login_users, root=None
     ):
         self.sites_list = sites_list
         try:
-            self.discovered_page_links = load_saved_page_links()
+            self.discovered_pages = load_saved_discovered_pages()
         except Exception as e:
             log.login(f"could not load saved discovered pages: {e}")
-            self.discovered_page_links = {}
-        self.page_links = merge_page_links(
-            page_links or {}, self.discovered_page_links
+            self.discovered_pages = []
+        self.property_list = merge_page_names(
+            property_list, self.discovered_pages
         )
-        self.property_list = list(self.page_links) or property_list
         try:
             saved_selections = load_saved_selections()
         except Exception as e:
@@ -1426,15 +1725,15 @@ class GUI:
         self.selected_sites = saved_selections["sites"]
         self.selected_properties = saved_selections["properties"]
                     
-        #fetch users once
+        # Credentials are loaded only when an authenticated action is requested.
         self.user_list = login_users
 
         #Tkinter GUI
         if root is None:
             root = tk.Tk()
-        if self.discovered_page_links and self.property_list != property_list:
+        if self.discovered_pages and self.property_list != property_list:
             log.login(
-                f"loaded {len(self.discovered_page_links)} previously discovered pages"
+                f"loaded {len(self.discovered_pages)} previously discovered pages"
             )
         root.title("Trend Alarm destination crawler")
         root.minsize(920, 300)
@@ -1519,7 +1818,7 @@ class GUI:
         self.list_path_label.pack(fill=tk.X)
         self.login_path_label = tk.Label(
             status,
-            text=f"Login workbook loaded: {os.path.basename(selected_login_path)}",
+            text=f"Login workbook selected: {os.path.basename(selected_login_path)}",
             anchor="w",
             justify=tk.LEFT,
             wraplength=860,
@@ -1596,16 +1895,7 @@ with logger(LogFile) as log, logger(ErrorLog) as error:
 
     while True:
         if login_workbook_path and os.path.isfile(login_workbook_path):
-            try:
-                initial_user_list = fetch_users(login_workbook_path)
-                break
-            except Exception as e:
-                log.login(f"error reading login workbook {login_workbook_path}: {e}")
-                messagebox.showerror(
-                    "Could not read login workbook",
-                    f"The login workbook could not be loaded:\n{e}\n\nPlease select another file.",
-                    parent=picker_root,
-                )
+            break
         elif login_workbook_path:
             log.login(f"saved login workbook not found: {login_workbook_path}")
 
@@ -1620,13 +1910,15 @@ with logger(LogFile) as log, logger(ErrorLog) as error:
             picker_root.destroy()
             raise SystemExit(0)
 
+    initial_user_list = None
+
     try:
         save_login_path(login_workbook_path)
     except Exception as e:
         log.login(f"could not remember login-workbook path: {e}")
         messagebox.showwarning(
-            "Workbook loaded, but not saved",
-            f"The login workbook is loaded for this run, but its path could not be saved:\n{e}",
+            "Workbook selected, but not saved",
+            f"The login workbook is selected for this run, but its path could not be saved:\n{e}",
             parent=picker_root,
         )
 
@@ -1634,8 +1926,13 @@ with logger(LogFile) as log, logger(ErrorLog) as error:
     log.login(f"sites list: {unique_Sites}")
 
     with open(resource_path('json_dat/pages.json'), 'r') as json_file:
-        pages = json.load(json_file)
-        property_list = list(pages)
+        property_list = json.load(json_file)
+        if isinstance(property_list, dict):
+            property_list = list(property_list)
+        if not isinstance(property_list, list) or any(
+            not isinstance(page, str) for page in property_list
+        ):
+            raise ValueError("The bundled page catalog must be a list of names.")
         log.login(f"property_list : {property_list}")
 
     #init mode
@@ -1646,7 +1943,6 @@ with logger(LogFile) as log, logger(ErrorLog) as error:
         login_workbook_path,
         initial_user_list,
         root=picker_root,
-        page_links=pages,
     )
     gui.root.deiconify()
     gui.root.mainloop()
